@@ -1,15 +1,19 @@
+import { getRepository } from './data/firestore';
+import { financialYear } from './data/repository';
 import React, { useState, useMemo, useEffect } from 'react';
 
 // --- TYPE DEFINITIONS ---
 interface Staff {
   id: string;
   name: string;
+  archived?: boolean;
 }
 
 interface Product {
   id: string;
   name: string;
   rate: number;
+  archived?: boolean;
 }
 
 interface Transaction {
@@ -168,7 +172,7 @@ export default function App() {
   const [newTxStaff, setNewTxStaff] = useState<string>('');
   const [newTxItems, setNewTxItems] = useState<DisbursementItem[]>([]);
   const [loginFinancialYear, setLoginFinancialYear] = useState<string>('2026');
-  const [tableMissingError, setTableMissingError] = useState<string | null>(null);
+  const [dataError, setDataError] = useState<string | null>(null);
   const [currentSelectedProduct, setCurrentSelectedProduct] = useState<string>('');
   const [currentSelectedQuantity, setCurrentSelectedQuantity] = useState<string>('');
   
@@ -313,7 +317,7 @@ export default function App() {
     localStorage.removeItem('safa_session');
     setAuthName('');
     setAuthPassword('');
-    setTableMissingError(null);
+    setDataError(null);
     setTransactions([]);
     setLoginFinancialYear('2026');
   };
@@ -344,87 +348,32 @@ export default function App() {
     return () => { window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt); };
   }, []);
 
-  // --- DATA FETCHING (Only if authenticated) ---
-  const fetchEnterpriseData = async (showLoader = false) => {
-    const client = getSupabaseClient();
-    if (!client || !session) return;
-
-    if (showLoader) setIsLoading(true);
-    try {
-      const fyTable = `transaction_${activeFinancialYear}`;
-      const [staffRes, productsRes, txRes] = await Promise.all([
-        client.from('staff').select('*'),
-        client.from('products').select('*'),
-        client.from(fyTable).select('*').order('created_at', { ascending: false })
-      ]);
-
-      if (staffRes.data) setStaffList(staffRes.data);
-      if (productsRes.data) setProductList(productsRes.data);
-      if (txRes.data) {
-        setTransactions(txRes.data);
-        setTableMissingError(null);
-      } else if (txRes.error) {
-        // Fallback to plural transactions_${activeFinancialYear} in case user created it with plural name
-        const altRes = await client.from(`transactions_${activeFinancialYear}`).select('*').order('created_at', { ascending: false });
-        if (altRes.data) {
-          setTransactions(altRes.data);
-          setTableMissingError(null);
-        } else {
-          setTransactions([]);
-          if (txRes.error.code === '42P01' || altRes.error?.code === '42P01') {
-            setTableMissingError(activeFinancialYear);
-          }
-        }
-      }
-    } catch (err) {
-      console.error("Error fetching data from Supabase:", err);
-    } finally {
-      if (showLoader) setIsLoading(false);
-    }
-  };
-
+  // Firestore listeners keep the current financial year in sync.
   useEffect(() => {
-    if (!isLibLoaded || !session) return;
-
-    fetchEnterpriseData(true);
-
-    const intervalId = setInterval(() => { fetchEnterpriseData(false); }, 10000);
-
-    const client = getSupabaseClient();
-    if (!client) return;
-
-    const fyTable = `transaction_${activeFinancialYear}`;
-
-    const staffSubscription = client
-      .channel('staff-db-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'staff' }, () => {
-        client.from('staff').select('*').then(({ data }: any) => data && setStaffList(data));
-      })
-      .subscribe();
-
-    const productsSubscription = client
-      .channel('products-db-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, () => {
-        client.from('products').select('*').then(({ data }: any) => data && setProductList(data));
-      })
-      .subscribe();
-
-    const txSubscription = client
-      .channel(`${fyTable}-db-changes`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: fyTable }, () => {
-        client.from(fyTable).select('*').order('created_at', { ascending: false }).then(({ data }: any) => {
-          if (data) setTransactions(data);
-        });
-      })
-      .subscribe();
-
-    return () => {
-      client.removeChannel(staffSubscription);
-      client.removeChannel(productsSubscription);
-      client.removeChannel(txSubscription);
-      clearInterval(intervalId);
+    if (!session) return;
+    setIsLoading(true);
+    setDataError(null);
+    setTransactions([]);
+    const loaded = new Set<string>();
+    const ready = (key: string) => {
+      loaded.add(key);
+      if (loaded.size === 3) setIsLoading(false);
     };
-  }, [isLibLoaded, session, activeFinancialYear]);
+    const fail = (error: Error) => {
+      setDataError(error.message);
+      setIsLoading(false);
+    };
+    try {
+      return getRepository().subscribe(financialYear(activeFinancialYear), {
+        staff: rows => { setStaffList(rows); ready('staff'); },
+        products: rows => { setProductList(rows); ready('products'); },
+        transactions: rows => { setTransactions(rows); ready('transactions'); },
+        error: fail
+      });
+    } catch (error) {
+      fail(error instanceof Error ? error : new Error('Could not connect to Firestore.'));
+    }
+  }, [session, activeFinancialYear]);
 
   const handleInstallApp = async () => {
     if (!deferredPrompt) return;
@@ -436,88 +385,64 @@ export default function App() {
   };
 
   // --- HANDLERS & LOGIC ---
+  const reportDataError = (error: unknown) => {
+    setDataError(error instanceof Error ? error.message : 'Firestore operation failed.');
+  };
+
   const handleAddStaff = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newStaffName.trim()) return;
-    const client = getSupabaseClient();
-    if (!client) return;
     try {
-      const { data, error } = await client.from('staff').insert([{ name: newStaffName.trim() }]).select();
-      if (error) throw error;
-      if (data && data.length > 0) {
-        // Unpack flat row object (data) instead of storing the data array directly
-        setStaffList(prev => [...prev, data[0]]);
-        setNewStaffName('');
-      }
-    } catch (error: any) { console.error("Error:", error.message); }
+      await getRepository().addStaff(newStaffName);
+      setNewStaffName('');
+      setDataError(null);
+    } catch (error) { reportDataError(error); }
   };
 
   const handleRemoveStaff = async (id: string) => {
-    const client = getSupabaseClient();
-    if (!client) return;
     try {
-      const { error } = await client.from('staff').delete().eq('id', id);
-      if (error) throw error;
-      setStaffList(prev => prev.filter(s => s.id !== id));
-    } catch (error: any) { console.error("Error:", error.message); }
+      await getRepository().archiveStaff(id);
+      setDataError(null);
+    } catch (error) { reportDataError(error); }
   };
 
   const handleAddProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newProductName.trim() || !newProductRate) return;
-    const rateVal = parseFloat(newProductRate);
-    if (isNaN(rateVal) || rateVal < 0) return;
-    const client = getSupabaseClient();
-    if (!client) return;
+    const rate = Number(newProductRate);
+    if (!Number.isFinite(rate) || rate < 0) return;
     try {
-      const { data, error } = await client.from('products').insert([{ name: newProductName.trim(), rate: rateVal }]).select();
-      if (error) throw error;
-      if (data && data.length > 0) {
-        // Unpack flat row object (data) instead of storing the data array directly
-        setProductList(prev => [...prev, data[0]]);
-        setNewProductName('');
-        setNewProductRate('');
-      }
-    } catch (error: any) { console.error("Error:", error.message); }
+      await getRepository().addProduct(newProductName, rate);
+      setNewProductName('');
+      setNewProductRate('');
+      setDataError(null);
+    } catch (error) { reportDataError(error); }
   };
 
   const handleUpdateProduct = async (id: string, newName: string, newRate: string) => {
-    const parsed = parseFloat(newRate);
-    if (isNaN(parsed) || parsed < 0 || !newName.trim()) return;
-    const client = getSupabaseClient();
-    if (!client) return;
+    const rate = Number(newRate);
+    if (!newName.trim() || !newRate || !Number.isFinite(rate) || rate < 0) return;
     try {
-      const { data, error } = await client.from('products').update({ name: newName.trim(), rate: parsed }).eq('id', id).select();
-      if (error) throw error;
-      if (data && data.length > 0) {
-        setProductList(prev => prev.map(p => p.id === id ? data[0] : p));
-        setEditingProductId(null);
-      }
-    } catch (error: any) { console.error("Error:", error.message); }
+      await getRepository().updateProduct(id, newName, rate);
+      setEditingProductId(null);
+      setDataError(null);
+    } catch (error) { reportDataError(error); }
   };
 
   const handleUpdateStaff = async (id: string, newName: string) => {
     if (!newName.trim()) return;
-    const client = getSupabaseClient();
-    if (!client) return;
     try {
-      const { data, error } = await client.from('staff').update({ name: newName.trim() }).eq('id', id).select();
-      if (error) throw error;
-      if (data && data.length > 0) {
-        setStaffList(prev => prev.map(s => s.id === id ? data[0] : s));
-        setEditingStaffId(null);
-      }
-    } catch (error: any) { console.error("Error:", error.message); }
+      await getRepository().updateStaff(id, newName);
+      setEditingStaffId(null);
+      setDataError(null);
+    } catch (error) { reportDataError(error); }
   };
 
   const handleRemoveProduct = async (id: string) => {
-    const client = getSupabaseClient();
-    if (!client) return;
     try {
-      const { error } = await client.from('products').delete().eq('id', id);
-      if (error) throw error;
-      setProductList(prev => prev.filter(p => p.id !== id));
-    } catch (error: any) { console.error("Error:", error.message); }
+      await getRepository().archiveProduct(id);
+      setDataError(null);
+    } catch (error) { reportDataError(error); }
   };
 
   const handleAddItemToTxList = () => {
@@ -551,75 +476,37 @@ export default function App() {
     e.preventDefault();
     if (!newTxStaff || newTxItems.length === 0 || !newTxDate) return;
 
-    const client = getSupabaseClient();
-    if (!client) return;
-
     const [year, month, day] = newTxDate.split('-');
     const txDateObj = new Date(Number(year), Number(month) - 1, Number(day));
     const now = new Date();
     txDateObj.setHours(now.getHours(), now.getMinutes(), now.getSeconds());
-
-    const timestampStr = `${txDateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ${txDateObj.toLocaleDateString('en-GB')}`;
-    const createdAtIso = txDateObj.toISOString();
-
-    const inserts = newTxItems.map(item => {
-      const prod = productList.find(p => p.id === item.product_id)!;
-      return {
-        staff_id: newTxStaff,
-        product_id: item.product_id,
-        quantity: item.quantity,
-        rate: prod.rate,
-        total: item.quantity * prod.rate,
-        timestamp: timestampStr,
-        created_at: createdAtIso
-      };
-    });
-
+    const timestamp = `${txDateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ${txDateObj.toLocaleDateString('en-GB')}`;
     try {
-      const fyTable = `transaction_${activeFinancialYear}`;
-      let { data, error } = await client.from(fyTable).insert(inserts).select();
-      if (error && error.code === '42P01') {
-        const fallback = await client.from(`transactions_${activeFinancialYear}`).insert(inserts).select();
-        data = fallback.data;
-        error = fallback.error;
+      const lines = newTxItems.map(item => {
+        const product = productList.find(p => p.id === item.product_id && !p.archived);
+        if (!product) throw new Error('A selected product is unavailable.');
+        return { ...item, rate: product.rate };
+      });
+      if (!staffList.some(s => s.id === newTxStaff && !s.archived)) {
+        throw new Error('The selected staff member is unavailable.');
       }
-      if (error) {
-        if (error.code === '42P01') {
-          setTableMissingError(activeFinancialYear);
-          alert(`Table transaction_${activeFinancialYear} does not exist yet in Supabase. Please copy and run the creation SQL in your Supabase SQL Editor.`);
-          return;
-        }
-        throw error;
-      }
-      if (data && data.length > 0) {
-        setTransactions(prev => [...data, ...prev]);
-        setNewTxStaff('');
-        setNewTxItems([]);
-        setCurrentSelectedProduct('');
-        setCurrentSelectedQuantity('');
-        setNewTxDate(new Date().toISOString().split('T')[0]);
-        // Show success popup instead of switching tabs
-        setSuccessMessage('Disbursement successfully recorded and stored in the vault.');
-      }
-    } catch (error: any) {
-      console.error("Error:", error.message);
-      alert(error.message || "Failed to record disbursement");
-    }
+      await getRepository().logDisbursement(financialYear(activeFinancialYear), newTxStaff,
+        lines, timestamp, txDateObj.toISOString());
+      setNewTxStaff('');
+      setNewTxItems([]);
+      setCurrentSelectedProduct('');
+      setCurrentSelectedQuantity('');
+      setNewTxDate(new Date().toISOString().split('T')[0]);
+      setDataError(null);
+      setSuccessMessage('Disbursement successfully recorded.');
+    } catch (error) { reportDataError(error); }
   };
 
   const handleDeleteTransaction = async (txId: string) => {
-    const client = getSupabaseClient();
-    if (!client) return;
     try {
-      const fyTable = `transaction_${activeFinancialYear}`;
-      let { error } = await client.from(fyTable).delete().eq('id', txId);
-      if (error && error.code === '42P01') {
-        const fallback = await client.from(`transactions_${activeFinancialYear}`).delete().eq('id', txId);
-        error = fallback.error;
-      }
-      if (error) throw error;
-      setTransactions(prev => prev.filter(t => t.id !== txId));
-    } catch (error: any) { console.error("Error:", error.message); }
+      await getRepository().archiveTransaction(financialYear(activeFinancialYear), txId);
+      setDataError(null);
+    } catch (error) { reportDataError(error); }
   };
 
   // --- ADVANCED DATE FILTER RESOLVER ---
@@ -875,6 +762,9 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#FAF8F5] text-[#2C211A] font-sans antialiased selection:bg-[#EEDFCC] selection:text-[#5C4033] flex flex-col">
       
+      {dataError && <div role="alert" className="bg-amber-50 border border-amber-300 text-amber-900 px-4 py-3">
+        Firestore: {dataError}
+      </div>}
       {/* Decorative Orbs */}
       <div className="absolute top-0 left-1/4 w-96 h-96 bg-[#F3ECE0] rounded-full blur-3xl opacity-60 -z-10 pointer-events-none" />
       <div className="absolute top-1/3 right-1/4 w-80 h-80 bg-[#E8DFD0] rounded-full blur-3xl opacity-40 -z-10 pointer-events-none" />
@@ -1130,7 +1020,7 @@ export default function App() {
                   <div className="space-y-1.5">
                     <label className="text-[11px] font-bold text-[#5C4033] uppercase tracking-widest pl-1">2. Assign Staff</label>
                     <SearchableSelect
-                      options={staffList.map(s => ({ id: s.id, label: s.name }))}
+                      options={staffList.filter(s => !s.archived).map(s => ({ id: s.id, label: s.name }))}
                       value={newTxStaff}
                       onChange={setNewTxStaff}
                       placeholder="-- Select Authorized Staff --"
@@ -1145,7 +1035,7 @@ export default function App() {
                   <div className="flex flex-col sm:flex-row gap-3">
                     <div className="flex-1">
                       <SearchableSelect
-                        options={productList.map(p => ({ id: p.id, label: `${p.name} (₹${p.rate})` }))}
+                        options={productList.filter(p => !p.archived).map(p => ({ id: p.id, label: `${p.name} (₹${p.rate})` }))}
                         value={currentSelectedProduct}
                         onChange={setCurrentSelectedProduct}
                         placeholder="-- Choose Catalog SKU --"
@@ -1274,7 +1164,7 @@ export default function App() {
                 </div>
 
                 <div className="flex-1 overflow-y-auto pr-2 space-y-2.5">
-                  {staffList.map((staff) => (
+                  {staffList.filter(s => !s.archived).map((staff) => (
                     <div key={staff.id} className="flex items-center justify-between p-3.5 bg-white rounded-2xl border border-[#EBE3D5] shadow-sm hover:border-[#D5C9B7] transition-all">
                       <div className="flex items-center gap-3 w-full mr-2">
                         <div className="w-8 h-8 rounded-full bg-[#FAF5EE] border border-[#EBE3D5] flex items-center justify-center text-xs font-bold text-[#5C4033] shrink-0">
@@ -1369,7 +1259,7 @@ export default function App() {
                 </div>
 
                 <div className="flex-1 overflow-y-auto pr-2 space-y-2.5">
-                  {productList.map((product) => (
+                  {productList.filter(p => !p.archived).map((product) => (
                     <div key={product.id} className="p-3.5 bg-white rounded-2xl border border-[#EBE3D5] shadow-sm hover:border-[#D5C9B7] transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div className="flex items-center gap-3 w-full mr-2">
                         <span className="w-2.5 h-2.5 rounded-full bg-[#8B6E53] shrink-0"></span>
