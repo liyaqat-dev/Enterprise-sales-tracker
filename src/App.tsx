@@ -1,5 +1,7 @@
-import { getRepository } from './data/firestore';
+import { getFirebaseAuth, getFirebaseDb, getRepository } from './data/firestore';
 import { financialYear } from './data/repository';
+import { onAuthStateChanged, signInWithEmailAndPassword, signOut } from 'firebase/auth';
+import { doc, getDoc } from 'firebase/firestore';
 import React, { useState, useMemo, useEffect } from 'react';
 
 // --- TYPE DEFINITIONS ---
@@ -41,22 +43,6 @@ const formatDisplayTimestamp = (ts: string, createdAt?: string) => {
   }
   return ts;
 };
-
-// --- CLIENT LAZY LOADER FOR LIVE PREVIEW SUPPORT ---
-const supabaseUrl = 'https://aormlfkegnheawtqrtvx.supabase.co';
-const supabaseKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImFvcm1sZmtlZ25oZWF3dHFydHZ4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzk4MDEwMDYsImV4cCI6MjA5NTM3NzAwNn0.pf4YCh2E4g5L_K6bM1WZZ5byiAWEp_2LzUbMke9OqNM';
-
-let supabaseClientInstance: any = null;
-
-function getSupabaseClient() {
-  if (supabaseClientInstance) return supabaseClientInstance;
-  // @ts-ignore
-  if (typeof window !== 'undefined' && window.supabase) {
-    // @ts-ignore
-    supabaseClientInstance = window.supabase.createClient(supabaseUrl, supabaseKey);
-  }
-  return supabaseClientInstance;
-}
 
 const SearchableSelect = ({
   options,
@@ -136,12 +122,11 @@ const SearchableSelect = ({
 
 export default function App() {
   // --- AUTH & SYSTEM STATES ---
-  const [isLibLoaded, setIsLibLoaded] = useState<boolean>(false);
   const [isXlsxLoaded, setIsXlsxLoaded] = useState<boolean>(false);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   
   const [session, setSession] = useState<any>(null);
-  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
+  const authMode = 'login' as const;
   
   // Custom Name-based Auth
   const [authName, setAuthName] = useState('');
@@ -193,133 +178,120 @@ export default function App() {
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
 
-  // --- SCRIPT INJECTOR FOR SUPABASE & SHEETJS ---
+  // Load SheetJS for the existing Excel export workflow.
   useEffect(() => {
-    // 1. Load Supabase
-    // @ts-ignore
-    if (typeof window !== 'undefined' && window.supabase) {
-      setIsLibLoaded(true);
-    } else {
-      const supabaseScript = document.createElement('script');
-      supabaseScript.src = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.43.4/dist/umd/supabase.js';
-      supabaseScript.async = true;
-      supabaseScript.onload = () => { setIsLibLoaded(true); };
-      document.head.appendChild(supabaseScript);
-    }
-
-    // 2. Load SheetJS (XLSX)
     // @ts-ignore
     if (typeof window !== 'undefined' && window.XLSX) {
       setIsXlsxLoaded(true);
-    } else {
-      const xlsxScript = document.createElement('script');
-      xlsxScript.src = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
-      xlsxScript.async = true;
-      xlsxScript.onload = () => { setIsXlsxLoaded(true); };
-      document.head.appendChild(xlsxScript);
+      return;
     }
+    const xlsxScript = document.createElement('script');
+    xlsxScript.src = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
+    xlsxScript.async = true;
+    xlsxScript.onload = () => setIsXlsxLoaded(true);
+    xlsxScript.onerror = () => setDataError('Could not load the Excel export library.');
+    document.head.appendChild(xlsxScript);
+    return () => { xlsxScript.remove(); };
   }, []);
 
-  // --- DATABASE-BACKED SESSION RESTORATION ---
+  // Restore Firebase Authentication sessions and validate the admin profile in Firestore.
   useEffect(() => {
-    if (!isLibLoaded) return;
-    
-    // Check if there is an active local storage session from our custom database logins
-    const savedSession = localStorage.getItem('safa_session');
-    if (savedSession) {
-      setSession(JSON.parse(savedSession));
-    }
-    setIsLoading(false);
-  }, [isLibLoaded]);
-
-  const handleAuth = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!authName.trim()) {
-      setAuthError('Please enter your name.');
-      return;
-    }
-
-    setAuthLoading(true);
-    setAuthError('');
-    const client = getSupabaseClient();
-    if (!client) {
-      setAuthError('Database services are still starting. Please try again.');
-      setAuthLoading(false);
-      return;
-    }
-
-    // Convert name directly to a secure email address format behind the scenes
-    const generatedEmail = `${authName.trim().replace(/\s+/g, '').toLowerCase()}@safa.com`;
-    // Master Role Definition: password "786786" is flagged as Admin, any other password is standard staff
-    const userRole = authPassword === '786786' ? 'admin' : 'staff';
-
-    try {
-      if (authMode === 'signup') {
-        // 1. Verify if user email/name combination already exists in public table using standard .eq filter
-        const { data: existingUser, error: checkError } = await client
-          .from('users')
-          .select('*')
-          .eq('email', generatedEmail)
-          .maybeSingle();
-
-        if (checkError) throw checkError;
-        if (existingUser) {
-          throw new Error('This operator name is already registered.');
+    const auth = getFirebaseAuth();
+    return onAuthStateChanged(auth, async user => {
+      if (!user) {
+        setSession(null);
+        setIsLoading(false);
+        return;
+      }
+      try {
+        const profile = await getDoc(doc(getFirebaseDb(), 'admins', user.uid));
+        const data = profile.data();
+        if (!profile.exists() || data?.role !== 'admin' || data?.active !== true) {
+          await signOut(auth);
+          setSession(null);
+          setAuthError('This account is not authorized to access SAFA Enterprise Sales Tracker.');
+          setIsLoading(false);
+          return;
         }
-
-        // 2. Insert user directly into Supabase custom database table
-        const { error: insertError } = await client
-          .from('users')
-          .insert([{ email: generatedEmail, password: authPassword, role: userRole }]);
-
-        if (insertError) throw insertError;
-
-        alert('Registration successful! You can now log in.');
-        setAuthMode('login');
-      } else {
-        // Login: Validate Name (email format) and Password directly from PostgreSQL
-        const { data: user, error: loginError } = await client
-          .from('users')
-          .select('*')
-          .eq('email', generatedEmail)
-          .eq('password', authPassword)
-          .maybeSingle();
-
-        if (loginError) throw loginError;
-        if (!user) {
-          throw new Error('Invalid operator name or password.');
-        }
-
-        // Construct session data in identical structure to support existing header/avatar views
-        const sessionData = {
+        setSession({
           user: {
+            uid: user.uid,
             email: user.email,
             user_metadata: {
-              full_name: authName.trim(),
-              role: user.role,
+              full_name: data.username || 'SAFA Foods',
+              role: data.role,
               financial_year: loginFinancialYear
             }
           }
-        };
-
-        setSession(sessionData);
-        localStorage.setItem('safa_session', JSON.stringify(sessionData));
+        });
+        setIsLoading(false);
+      } catch (error) {
+        console.error('Firebase session validation failed:', error);
+        setAuthError('Could not verify your account permissions. Please try again.');
+        setSession(null);
+        setIsLoading(false);
       }
+    });
+  }, []);
+
+  const handleAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthLoading(true);
+    setAuthError('');
+    try {
+      if (authName.trim().toLowerCase() !== 'safafoods') {
+        throw new Error('Invalid username or password.');
+      }
+      if (!authPassword) throw new Error('Please enter your password.');
+
+      const credential = await signInWithEmailAndPassword(
+        getFirebaseAuth(),
+        'safafoods@safa.com',
+        authPassword
+      );
+      const profile = await getDoc(doc(getFirebaseDb(), 'admins', credential.user.uid));
+      const data = profile.data();
+      if (!profile.exists() || data?.role !== 'admin' || data?.active !== true) {
+        await signOut(getFirebaseAuth());
+        throw new Error('This account is not authorized to access this application.');
+      }
+
+      setSession({
+        user: {
+          uid: credential.user.uid,
+          email: credential.user.email,
+          user_metadata: {
+            full_name: data.username || 'SAFA Foods',
+            role: data.role,
+            financial_year: loginFinancialYear
+          }
+        }
+      });
+      setAuthPassword('');
     } catch (err: any) {
-      setAuthError(err.message || 'Authentication failed. Please verify credentials.');
+      const code = err?.code as string | undefined;
+      setAuthError(
+        code === 'auth/invalid-credential' || code === 'auth/wrong-password' ||
+        code === 'auth/user-not-found' || code === 'auth/invalid-email'
+          ? 'Invalid username or password.'
+          : err?.message || 'Authentication failed. Please try again.'
+      );
     } finally {
       setAuthLoading(false);
     }
   };
 
   const handleLogout = async () => {
-    setSession(null);
-    localStorage.removeItem('safa_session');
-    setAuthName('');
-    setAuthPassword('');
-    setDataError(null);
-    setTransactions([]);
-    setLoginFinancialYear('2026');
+    try {
+      await signOut(getFirebaseAuth());
+    } finally {
+      setSession(null);
+      setAuthName('');
+      setAuthPassword('');
+      setDataError(null);
+      setTransactions([]);
+      setLoginFinancialYear('2026');
+    }
   };
 
   // Extract precise role assignment from the persistent database metadata
@@ -630,6 +602,14 @@ export default function App() {
   }
 
   // --- 1. INSTAGRAM STYLE AUTHENTICATION VIEW ---
+  if (isLoading && !session) {
+    return (
+      <div className="min-h-screen bg-[#FAF8F5] flex items-center justify-center">
+        <div className="w-10 h-10 border-4 border-[#D5C9B7] border-t-[#5C4033] rounded-full animate-spin" />
+      </div>
+    );
+  }
+
   if (!session) {
     return (
       <div className="min-h-screen bg-[#FAF8F5] flex items-center justify-center p-4 selection:bg-[#EEDFCC]">
@@ -656,14 +636,14 @@ export default function App() {
             <h2 className="text-sm font-medium tracking-widest uppercase text-amber-900/60 mt-1">Dealer of Taste</h2>
             
             <p className="text-center text-xs text-amber-900/50 mt-4">
-              {authMode === 'login' ? 'Authorized Access Portal' : 'Register Operator Account'}
+              Authorized Access Portal
             </p>
           </div>
 
           <form onSubmit={handleAuth} className="space-y-3">
             <input
               type="text"
-              placeholder="Your Name"
+              placeholder="Username"
               required
               value={authName}
               onChange={(e) => setAuthName(e.target.value)}
@@ -721,25 +701,11 @@ export default function App() {
                   <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                 </svg>
               ) : (
-                authMode === 'login' ? 'Log In' : 'Sign Up'
+                'Log In'
               )}
             </button>
           </form>
 
-          <div className="mt-8 text-center border-t border-[#EBE3D5] pt-5">
-            <span className="text-xs text-amber-900/60">
-              {authMode === 'login' ? "Don't have an account? " : "Already have an account? "}
-            </span>
-            <button
-              onClick={() => {
-                setAuthMode(authMode === 'login' ? 'signup' : 'login');
-                setAuthError('');
-              }}
-              className="text-xs font-bold text-[#5C4033] hover:underline"
-            >
-              {authMode === 'login' ? 'Sign up' : 'Log in'}
-            </button>
-          </div>
         </div>
       </div>
     );
