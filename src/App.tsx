@@ -206,7 +206,7 @@ export default function App() {
       try {
         const profile = await getDoc(doc(getFirebaseDb(), 'admins', user.uid));
         const data = profile.data();
-        if (!profile.exists() || data?.role !== 'admin' || data?.active === false) {
+        if (!profile.exists() || data?.role !== 'admin' || data?.active !== true) {
           await signOut(auth);
           setSession(null);
           setAuthError('This account is not authorized to access SAFA Enterprise Sales Tracker.');
@@ -276,86 +276,6 @@ export default function App() {
           ? 'Invalid username or password.'
           : err?.message || 'Authentication failed. Please try again.'
       );
-    } finally {
-      setAuthLoading(false);
-    }
-  };
-
-  const handleAuth = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!authName.trim()) {
-      setAuthError('Please enter your name.');
-      return;
-    }
-
-    setAuthLoading(true);
-    setAuthError('');
-    const client = getSupabaseClient();
-    if (!client) {
-      setAuthError('Database services are still starting. Please try again.');
-      setAuthLoading(false);
-      return;
-    }
-
-    // Convert name directly to a secure email address format behind the scenes
-    const generatedEmail = `${authName.trim().replace(/\s+/g, '').toLowerCase()}@safa.com`;
-    // Master Role Definition: password "786786" is flagged as Admin, any other password is standard staff
-    const userRole = authPassword === '786786' ? 'admin' : 'staff';
-
-    try {
-      if (authMode === 'signup') {
-        // 1. Verify if user email/name combination already exists in public table using standard .eq filter
-        const { data: existingUser, error: checkError } = await client
-          .from('users')
-          .select('*')
-          .eq('email', generatedEmail)
-          .maybeSingle();
-
-        if (checkError) throw checkError;
-        if (existingUser) {
-          throw new Error('This operator name is already registered.');
-        }
-
-        // 2. Insert user directly into Supabase custom database table
-        const { error: insertError } = await client
-          .from('users')
-          .insert([{ email: generatedEmail, password: authPassword, role: userRole }]);
-
-        if (insertError) throw insertError;
-
-        alert('Registration successful! You can now log in.');
-        setAuthMode('login');
-      } else {
-        // Login: Validate Name (email format) and Password directly from PostgreSQL
-        const { data: user, error: loginError } = await client
-          .from('users')
-          .select('*')
-          .eq('email', generatedEmail)
-          .eq('password', authPassword)
-          .maybeSingle();
-
-        if (loginError) throw loginError;
-        if (!user) {
-          throw new Error('Invalid operator name or password.');
-        }
-
-        // Construct session data in identical structure to support existing header/avatar views
-        const sessionData = {
-          user: {
-            email: user.email,
-            user_metadata: {
-              full_name: authName.trim(),
-              role: user.role,
-              financial_year: loginFinancialYear
-            }
-          }
-        };
-
-        setSession(sessionData);
-        localStorage.setItem('safa_session', JSON.stringify(sessionData));
-      }
-    } catch (err: any) {
-      setAuthError(err.message || 'Authentication failed. Please verify credentials.');
     } finally {
       setAuthLoading(false);
     }
