@@ -122,7 +122,6 @@ const SearchableSelect = ({
 
 export default function App() {
   // --- AUTH & SYSTEM STATES ---
-  const [isXlsxLoaded, setIsXlsxLoaded] = useState<boolean>(false);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   
   const [session, setSession] = useState<any>(null);
@@ -182,13 +181,11 @@ export default function App() {
   useEffect(() => {
     // @ts-ignore
     if (typeof window !== 'undefined' && window.XLSX) {
-      setIsXlsxLoaded(true);
       return;
     }
     const xlsxScript = document.createElement('script');
     xlsxScript.src = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
     xlsxScript.async = true;
-    xlsxScript.onload = () => setIsXlsxLoaded(true);
     xlsxScript.onerror = () => setDataError('Could not load the Excel export library.');
     document.head.appendChild(xlsxScript);
     return () => { xlsxScript.remove(); };
@@ -592,14 +589,6 @@ export default function App() {
 
 
   // ================= RENDER BLOCKS =================
-
-  if (!isLibLoaded || !isXlsxLoaded) {
-    return (
-      <div className="min-h-screen bg-[#FAF8F5] flex items-center justify-center">
-        <div className="w-10 h-10 border-4 border-[#D5C9B7] border-t-[#5C4033] rounded-full animate-spin"></div>
-      </div>
-    );
-  }
 
   // --- 1. INSTAGRAM STYLE AUTHENTICATION VIEW ---
   if (isLoading && !session) {
