@@ -251,7 +251,7 @@ export default function App() {
       );
       const profile = await getDoc(doc(getFirebaseDb(), 'admins', credential.user.uid));
       const data = profile.data();
-      if (!profile.exists() || data?.role !== 'admin' || data?.active === false) {
+      if (!profile.exists() || data?.role !== 'admin' || data?.active !== true) {
         await signOut(getFirebaseAuth());
         throw new Error('This account is not authorized to access this application.');
       }
