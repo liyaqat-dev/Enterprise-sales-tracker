@@ -1,0 +1,42 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isActiveAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'admin'
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active != false;
+    }
+
+    match /admins/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create, update, delete: if false;
+    }
+
+    match /users/{uid} {
+      allow read: if isActiveAdmin() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    match /staff/{document=**} {
+      allow read, write: if isActiveAdmin();
+    }
+
+    match /products/{document=**} {
+      allow read, write: if isActiveAdmin();
+    }
+
+    match /transaction_{year}/{document=**} {
+      allow read, write: if isActiveAdmin()
+        && year in ['2026', '2027', '2028', '2029', '2030'];
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
