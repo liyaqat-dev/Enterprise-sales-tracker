@@ -9,7 +9,8 @@ service cloud.firestore {
       return signedIn()
         && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
         && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'admin'
-        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true;
+        && (get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true
+          || get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == 'true');
     }
 
     // The signed-in administrator can read only their own profile.
