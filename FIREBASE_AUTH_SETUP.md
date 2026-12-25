@@ -16,7 +16,7 @@ The application now uses Firebase Authentication for password verification and a
 7. Add these fields:
    - `username` (string): `safafoods`
    - `role` (string): `admin`
-   - `active` (boolean): `true`
+   - `active`: Boolean `true` or string `"true"` (both are accepted by the compatibility check; Boolean `true` is preferred)
    - `createdAt` (timestamp): current timestamp
 8. Publish the rules from the repository's `firestore.rules` file to the Firestore database. Review them against any other collections your project uses before publishing.
 
