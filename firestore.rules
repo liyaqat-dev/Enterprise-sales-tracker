@@ -9,9 +9,11 @@ service cloud.firestore {
       return signedIn()
         && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
         && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'admin'
-        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active != false;
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true;
     }
 
+    // The signed-in administrator can read only their own profile.
+    // Profile creation and role changes must be performed by a trusted project owner.
     match /admins/{uid} {
       allow read: if signedIn() && request.auth.uid == uid;
       allow create, update, delete: if false;
@@ -30,11 +32,23 @@ service cloud.firestore {
       allow read, write: if isActiveAdmin();
     }
 
-    match /transaction_{year}/{document=**} {
-      allow read, write: if isActiveAdmin()
-        && year in ['2026', '2027', '2028', '2029', '2030'];
+    match /transaction_2026/{document=**} {
+      allow read, write: if isActiveAdmin();
+    }
+    match /transaction_2027/{document=**} {
+      allow read, write: if isActiveAdmin();
+    }
+    match /transaction_2028/{document=**} {
+      allow read, write: if isActiveAdmin();
+    }
+    match /transaction_2029/{document=**} {
+      allow read, write: if isActiveAdmin();
+    }
+    match /transaction_2030/{document=**} {
+      allow read, write: if isActiveAdmin();
     }
 
+    // Deny every collection not explicitly listed above.
     match /{document=**} {
       allow read, write: if false;
     }
